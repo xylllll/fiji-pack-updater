@@ -1,0 +1,4 @@
+# Runtime tests use only the Python standard library.
+# Build / asset regeneration:
+pyinstaller>=6.0
+Pillow>=10.0

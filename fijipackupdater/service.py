@@ -1,0 +1,619 @@
+"""更新流程编排：检查 → 测速 → 下载 → 校验 → 解压 → 备份替换 → 恢复用户文件。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+from . import __version__, config
+from .downloader import (ChecksumMismatch, DownloadCancelled, DownloadError,
+                         RangeDownloader, RangeUnsupported)
+from .installer import (ExtractionError, InstallCancelled, backup_and_swap,
+                        cleanup_old_backups, describe_processes, detect_app_root,
+                        extract_archive, free_space, is_app_root, make_staging_dir,
+                        remove_tree, restore_extras, running_fiji_processes)
+from .net import (HttpClient, MirrorMeta, NetworkError, ProbeResult,
+                  fetch_mirror_meta, parse_sha512, probe_mirror)
+from .util import format_bytes, format_datetime, format_speed
+from .version import (LocalVersion, ensure_parent_writable, local_version,
+                      validate_install_dir, write_record)
+
+log = logging.getLogger(__name__)
+
+
+class InstallError(Exception):
+    pass
+
+
+ProgressCallback = Callable[[int, int, float, Optional[float]], None]
+StageCallback = Callable[[str, int], None]
+
+
+@dataclass
+class UpdateCheck:
+    local: LocalVersion
+    filename: str
+    sources: list[MirrorMeta] = field(default_factory=list)
+    selected: Optional[MirrorMeta] = None
+    remote_build: Optional[datetime] = None
+    remote_size: Optional[int] = None
+    remote_sha512: Optional[str] = None
+    needs_update: Optional[bool] = None
+    status: str = "unknown"  # latest / update / unknown
+    message: str = ""
+    warnings: list[str] = field(default_factory=list)
+    cached: bool = False
+
+    @property
+    def remote_host(self) -> str:
+        if not self.selected:
+            return "—"
+        return self.selected.base.split("//", 1)[-1].split("/", 1)[0]
+
+
+@dataclass
+class UpdateResult:
+    updated: bool
+    check: UpdateCheck
+    backup: Optional[Path] = None
+    restored: dict = field(default_factory=dict)
+    message: str = ""
+
+
+def _parallel_daemon(func, items, timeout: float, cancel: Optional[threading.Event] = None):
+    """用守护线程并行执行，超时或取消即返回；避免退出时被非守护线程卡住。"""
+    result_queue: queue.Queue = queue.Queue()
+    threads = []
+    for index, item in enumerate(items):
+        def worker(i=index, value=item):
+            try:
+                result_queue.put((i, func(value), None))
+            except Exception as exc:  # noqa: BLE001
+                result_queue.put((i, None, exc))
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        threads.append(thread)
+    results: dict[int, tuple] = {}
+    deadline = time.monotonic() + timeout
+    while len(results) < len(items):
+        if cancel is not None and cancel.is_set():
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            index, value, error = result_queue.get(timeout=min(0.5, remaining))
+            results[index] = (value, error)
+        except queue.Empty:
+            continue
+    return results
+
+
+class UpdaterService:
+    def __init__(self, settings: config.Settings,
+                 progress: Optional[ProgressCallback] = None,
+                 stage: Optional[StageCallback] = None,
+                 cancel: Optional[threading.Event] = None):
+        self.settings = settings
+        self.progress = progress
+        self.stage = stage
+        self.cancel = cancel or threading.Event()
+        self.client = HttpClient(timeout=20)
+
+    # ------------------------------------------------------------------
+    # 工具
+    # ------------------------------------------------------------------
+    def _stage(self, text: str, total: int = 0) -> None:
+        log.info("【%s】", text)
+        if self.stage:
+            try:
+                self.stage(text, total)
+            except Exception:
+                pass
+
+    def _progress(self, done: int, total: int, speed: float = 0.0,
+                  eta: Optional[float] = None) -> None:
+        if self.progress:
+            try:
+                self.progress(done, total, speed, eta)
+            except Exception:
+                pass
+
+    def _check_cancel(self) -> None:
+        if self.cancel.is_set():
+            raise DownloadCancelled("已取消")
+
+    def _cache_path(self) -> Path:
+        return config.cache_dir() / "latest.json"
+
+    # ------------------------------------------------------------------
+    # 检查更新
+    # ------------------------------------------------------------------
+    def check(self) -> UpdateCheck:
+        install_dir = Path(self.settings.install_dir)
+        local = local_version(install_dir)
+        filename = config.zip_filename()
+        bases = self.settings.mirror_bases()
+        self._stage("检查更新", 0)
+        log.info("检查镜像：%s", "，".join(bases))
+        metas = self._fetch_all_meta(bases, filename)
+        self._check_cancel()
+        cached = False
+        if not any(meta.ok for meta in metas):
+            cached_metas = self._load_cache(filename)
+            if cached_metas:
+                metas = cached_metas
+                cached = True
+                self._stage("使用缓存的版本信息", 0)
+                log.warning("所有镜像均失败，使用上次缓存的版本信息（可能已过期）")
+            else:
+                details = "；".join(f"{m.base}: {m.error}" for m in metas) or "无可用镜像"
+                raise NetworkError(f"无法连接任何 Fiji 镜像。{details}")
+
+        warnings: list[str] = []
+        sha512, sha_note = self._resolve_checksum(metas)
+        if sha_note:
+            warnings.append(sha_note)
+        if sha512:
+            metas_matching = [m for m in metas if m.ok and (not m.sha512 or m.sha512 == sha512)]
+            if metas_matching:
+                metas = metas_matching
+        ok_metas = [m for m in metas if m.ok]
+        if not ok_metas:
+            raise NetworkError("镜像返回的版本信息不完整（没有文件大小）")
+
+        good = [m for m in ok_metas if m.sha512 == sha512] if sha512 else ok_metas
+        pool = good or ok_metas
+        selected = max(pool, key=lambda m: (m.last_modified or datetime(1970, 1, 1, tzinfo=timezone.utc)))
+        remote_build = selected.last_modified
+        if not remote_build:
+            remote_build = max((m.last_modified for m in pool if m.last_modified), default=None)
+        remote_size = selected.size
+        if remote_size is None:
+            remote_size = max((m.size for m in pool if m.size), default=None)
+
+        check = UpdateCheck(
+            local=local, filename=filename, sources=metas, selected=selected,
+            remote_build=remote_build, remote_size=remote_size, remote_sha512=sha512,
+            warnings=warnings, cached=cached,
+        )
+
+        if cached:
+            warnings.append("当前显示的是缓存信息；联网后请重新检查。")
+
+        self._compare(check)
+        if cached:
+            check.message += " 注意：当前显示的是离线缓存信息，联网后请重新检查。"
+        self._save_cache(metas, filename)
+        log.info("检查结果：%s", check.message)
+        return check
+
+    def _fetch_all_meta(self, bases: list[str], filename: str) -> list[MirrorMeta]:
+        def fetch(base: str) -> MirrorMeta:
+            return fetch_mirror_meta(base, filename, self.client, 18)
+
+        raw = _parallel_daemon(fetch, bases, timeout=50, cancel=self.cancel)
+        results: list[MirrorMeta] = []
+        for index, base in enumerate(bases):
+            result, error = raw.get(index, (None, "请求超时"))
+            if error is not None or result is None:
+                log.warning("镜像信息读取失败：%s（%s）", base, error)
+                results.append(MirrorMeta(base=base, url=f"{base}/{filename}", error=str(error)))
+            else:
+                results.append(result)
+        return results
+
+    def _resolve_checksum(self, metas: list[MirrorMeta]) -> tuple[Optional[str], Optional[str]]:
+        for meta in metas:
+            if not meta.sha512:
+                try:
+                    status, _, body, _ = self.client.fetch_bytes(
+                        meta.url + ".sha512", max_size=4096, timeout=18)
+                    if status == 200:
+                        value = parse_sha512(body.decode("utf-8", "replace"))
+                        if value:
+                            meta.sha512 = value
+                            meta.checksum_error = None
+                except Exception as exc:  # noqa: BLE001
+                    meta.checksum_error = str(exc)
+        values = [m.sha512 for m in metas if m.ok and m.sha512]
+        if not values:
+            return None, "无法获取 SHA-512 校验值；为安全起见将不会自动安装。"
+        distinct = sorted(set(values))
+        if len(distinct) == 1:
+            return distinct[0], None
+        counts: dict[str, int] = {}
+        for value in values:
+            counts[value] = counts.get(value, 0) + 1
+        official = [m.sha512 for m in metas if m.ok and m.sha512 and "imagej.net" in m.base]
+        chosen = official[0] if official else max(counts, key=counts.get)
+        others = [v[:12] + "…" for v in distinct if v != chosen]
+        return chosen, f"不同镜像的 SHA-512 不一致，已优先采用官方值；其他：{', '.join(others)}"
+
+    def _compare(self, check: UpdateCheck) -> None:
+        local = check.local
+        remote_build = check.remote_build
+        remote_sha = check.remote_sha512
+        record_sha = local.sha512
+        remote_date = remote_build.astimezone().date() if remote_build else None
+        local_date = local.build_time.astimezone().date() if local.build_time else None
+
+        if remote_sha and record_sha and remote_sha == record_sha:
+            check.needs_update = False
+            check.status = "latest"
+            check.message = "已是最新版本（安装记录中的 SHA-512 与最新完整包一致）。"
+            return
+
+        if local.record and local.build_time and remote_build:
+            if remote_date > local_date:
+                check.needs_update = True
+                check.status = "update"
+            elif remote_date == local_date:
+                # 同一天重建时用 SHA-512 区分
+                check.needs_update = bool(remote_sha and record_sha and remote_sha != record_sha)
+                check.status = "update" if check.needs_update else "latest"
+            else:
+                check.needs_update = False
+                check.status = "latest"
+        elif local.build_time and remote_build:
+            check.needs_update = remote_date > local_date
+            check.status = "update" if check.needs_update else "latest"
+        else:
+            check.needs_update = None
+            check.status = "unknown"
+
+        local_text = local.describe()
+        remote_text = format_datetime(remote_build) if remote_build else "未知"
+        if check.status == "update":
+            check.message = f"发现新版本：本地 {local_text} → 最新 {remote_text}。"
+        elif check.status == "latest":
+            if local.record:
+                check.message = f"已是最新版本（本地 {local_text}，远端 {remote_text}）。"
+            else:
+                check.message = (f"看起来已是最新（本地 {local_text}，远端 {remote_text}）。"
+                                 f"如果本地版本显示为推断值，可选择“重新安装最新版”强制校验。")
+        else:
+            check.message = (f"无法确定本地构建时间（{local_text}），远端最新为 {remote_text}。"
+                             f"建议直接下载并安装最新完整包。")
+
+    def _save_cache(self, metas: list[MirrorMeta], filename: str) -> None:
+        try:
+            data = {
+                "filename": filename,
+                "saved_at": datetime.now(timezone.utc).isoformat(),
+                "metas": [
+                    {
+                        "base": m.base, "url": m.url, "size": m.size,
+                        "last_modified": m.last_modified.isoformat() if m.last_modified else None,
+                        "etag": m.etag, "accept_ranges": m.accept_ranges,
+                        "sha512": m.sha512, "checksum_error": m.checksum_error,
+                        "error": m.error, "status": m.status,
+                    }
+                    for m in metas
+                ],
+            }
+            config.cache_dir().mkdir(parents=True, exist_ok=True)
+            path = self._cache_path()
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _load_cache(self, filename: str) -> list[MirrorMeta]:
+        try:
+            data = json.loads(self._cache_path().read_text(encoding="utf-8"))
+            if data.get("filename") != filename:
+                return []
+            metas = []
+            for item in data.get("metas", []):
+                dt = None
+                if item.get("last_modified"):
+                    try:
+                        dt = datetime.fromisoformat(item["last_modified"])
+                    except ValueError:
+                        dt = None
+                metas.append(MirrorMeta(
+                    base=item.get("base", ""), url=item.get("url", ""),
+                    size=item.get("size"), last_modified=dt, etag=item.get("etag"),
+                    accept_ranges=bool(item.get("accept_ranges")), sha512=item.get("sha512"),
+                    checksum_error=item.get("checksum_error"), error=item.get("error"),
+                    status=item.get("status"),
+                ))
+            return metas
+        except Exception:
+            return []
+
+    # ------------------------------------------------------------------
+    # 更新
+    # ------------------------------------------------------------------
+    def update(self, force: bool = False) -> UpdateResult:
+        check = self.check()
+        if check.needs_update is False and not force:
+            return UpdateResult(updated=False, check=check, message=check.message)
+        if check.needs_update is None and not force:
+            log.info("无法确定本地版本，将安装最新完整包。")
+        if check.cached and not force:
+            raise InstallError("当前只有缓存的版本信息，无法确认最新包。请联网后重试，或选择强制安装。")
+        if not check.remote_sha512:
+            raise InstallError("无法获取官方 SHA-512 校验值，已拒绝安装未校验的文件。")
+        if not check.remote_size:
+            raise InstallError("无法获取最新完整包大小。")
+
+        target = Path(self.settings.install_dir)
+        ok, message = validate_install_dir(target)
+        if not ok:
+            raise InstallError(message)
+        running = running_fiji_processes(target)
+        if running:
+            raise InstallError("Fiji 正在运行，请先完全退出后再更新。\n\n" + describe_processes(running))
+
+        try:
+            ensure_parent_writable(target)
+        except OSError as exc:
+            raise InstallError(f"没有权限写入安装目录的上级目录：{exc}") from exc
+
+        need_space = check.remote_size * 3 + 1024 ** 3
+        free = free_space(target.parent)
+        if free and free < need_space:
+            raise InstallError(
+                f"磁盘空间不足：需要约 {format_bytes(need_space)}，"
+                f"当前可用 {format_bytes(free)}。")
+        free_dl = free_space(config.download_dir().parent)
+        if free_dl and free_dl < check.remote_size * 2:
+            raise InstallError(
+                f"下载目录所在磁盘空间不足：需要约 {format_bytes(check.remote_size * 2)}，"
+                f"当前可用 {format_bytes(free_dl)}。")
+
+        sources = self._rank_sources(check)
+        if not sources:
+            raise InstallError("没有可用的下载镜像。")
+
+        self._check_cancel()
+        work_dir = config.download_dir() / f"fiji-{check.remote_sha512[:16]}"
+        zip_path: Optional[Path] = None
+        used_base: Optional[str] = None
+        last_error: Optional[Exception] = None
+        for meta in sources:
+            self._check_cancel()
+            if meta.size and meta.size != check.remote_size:
+                log.warning("跳过镜像 %s：文件大小 %s 与最新包 %s 不一致",
+                            meta.base, format_bytes(meta.size), format_bytes(check.remote_size))
+                continue
+            if meta.sha512 and meta.sha512 != check.remote_sha512:
+                log.warning("跳过镜像 %s：SHA-512 与选定值不一致", meta.base)
+                continue
+            host = meta.base.split("//", 1)[-1].split("/", 1)[0]
+            self._stage(f"下载（{host}）", check.remote_size)
+            log.info("下载源：%s（%s）", meta.url, host)
+            downloader = RangeDownloader(
+                url=meta.url,
+                size=check.remote_size,
+                work_dir=work_dir,
+                filename=check.filename,
+                expected_sha512=check.remote_sha512,
+                connections=self.settings.connections,
+                chunk_size=self.settings.chunk_mb * 1024 * 1024,
+                progress=self._progress,
+                cancel=self.cancel,
+                timeout=65,
+                stage_callback=lambda text: self._stage(text, check.remote_size),
+            )
+            try:
+                zip_path = downloader.download()
+                used_base = meta.base
+                break
+            except RangeUnsupported:
+                log.warning("镜像 %s 不支持 Range，尝试单连接下载…", host)
+                try:
+                    zip_path = downloader.download_sequential()
+                    used_base = meta.base
+                    break
+                except DownloadCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+                    log.warning("单连接下载失败：%s", exc)
+            except DownloadCancelled:
+                raise
+            except ChecksumMismatch as exc:
+                last_error = exc
+                log.error("下载文件校验失败：%s", exc)
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                log.warning("从 %s 下载失败：%s；尝试下一个镜像…", host, exc)
+
+        if not zip_path or not zip_path.is_file():
+            raise DownloadError(f"所有镜像均下载失败。{last_error or ''}")
+        self._check_cancel()
+
+        backup_path: Optional[Path] = None
+        restored: dict = {}
+        staging = make_staging_dir(target)
+        try:
+            self._stage("解压", 0)
+            log.info("解压到临时目录：%s", staging)
+            extract_archive(zip_path, staging, progress=self._extract_progress,
+                            cancel=self.cancel)
+
+            app_root = detect_app_root(staging)
+            if not is_app_root(app_root):
+                raise ExtractionError("解压结果不是有效的 Fiji 目录")
+            self._check_cancel()
+
+            running = running_fiji_processes(target)
+            if running:
+                raise InstallError("Fiji 正在运行，请先完全退出后再安装。\n\n" + describe_processes(running))
+
+            self._stage("安装（备份并替换）", 0)
+            backup_path = backup_and_swap(target, app_root,
+                                          keep_backup=self.settings.backup_before_update)
+            log.info("新版本已就位。")
+
+            if self.settings.preserve_user_files:
+                self._stage("恢复用户文件", 0)
+                try:
+                    restored = restore_extras(backup_path, target, cancel=None)
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("恢复用户文件失败（新版本已经安装成功）：%s", exc)
+                    restored = {"copied": [], "skipped": [], "failed": [str(exc)]}
+
+            record = {
+                "schema": 1,
+                "installed_build": check.remote_build.isoformat() if check.remote_build else None,
+                "installed_at": datetime.now(timezone.utc).isoformat(),
+                "sha512": check.remote_sha512,
+                "size": check.remote_size,
+                "source": used_base or (sources[0].base if sources else ""),
+                "previous_install": backup_path.name if self.settings.backup_before_update else None,
+                "tool_version": __version__,
+            }
+            try:
+                write_record(target, record)
+            except OSError as exc:
+                log.warning("写入安装记录失败：%s", exc)
+
+            self._copilotj_note(target, backup_path, restored)
+
+            if not self.settings.backup_before_update:
+                remove_tree(backup_path)
+                log.info("已删除临时旧版本目录（未保留备份）。")
+                backup_path = None
+            else:
+                try:
+                    cleanup_old_backups(target, max(1, self.settings.keep_backups))
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("清理旧备份失败：%s", exc)
+
+            self._cleanup_downloads(work_dir)
+            self._stage("完成", 0)
+            return UpdateResult(
+                updated=True, check=check, backup=backup_path, restored=restored,
+                message=f"已更新到 {format_datetime(check.remote_build)} 的完整包。",
+            )
+        except InstallCancelled:
+            raise DownloadCancelled("已取消")
+        finally:
+            remove_tree(staging)
+
+    def _extract_progress(self, done: int, total: int) -> None:
+        self._progress(done, total, 0.0, None)
+
+    def _cleanup_downloads(self, work_dir: Path) -> None:
+        if self.settings.keep_downloaded_zip:
+            log.info("已保留下载的完整包：%s", work_dir)
+            return
+        try:
+            if work_dir.is_dir():
+                for child in work_dir.iterdir():
+                    if child.is_file():
+                        child.unlink()
+                    elif child.is_dir():
+                        remove_tree(child)
+                work_dir.rmdir()
+                log.info("已删除下载缓存以节省空间。")
+        except OSError as exc:
+            log.warning("清理下载缓存失败：%s", exc)
+
+    def _rank_sources(self, check: UpdateCheck) -> list[MirrorMeta]:
+        candidates = [m for m in check.sources if m.ok and (not m.sha512 or m.sha512 == check.remote_sha512)]
+        if not candidates:
+            return []
+        if self.settings.mirror_mode != "auto" or len(candidates) == 1:
+            return candidates
+        self._check_cancel()
+        self._stage("测速选择镜像", 0)
+        log.info("正在测速选择最快镜像…")
+        def probe(base: str) -> ProbeResult:
+            return probe_mirror(base, check.filename, 6.0, self.client)
+
+        raw = _parallel_daemon(probe, [m.base for m in candidates], timeout=25, cancel=self.cancel)
+        probes: dict[str, ProbeResult] = {}
+        for index, meta in enumerate(candidates):
+            result, error = raw.get(index, (None, "测速超时"))
+            if error is not None or result is None:
+                result = ProbeResult(base=meta.base, error=str(error))
+            probes[meta.base] = result
+            if result.ok:
+                log.info("镜像速度：%s  %.0f KB/s", meta.base.split("//", 1)[-1].split("/", 1)[0],
+                         result.bps / 1024)
+            else:
+                log.warning("镜像测速失败：%s  %s", meta.base, result.error)
+
+        def score(meta: MirrorMeta) -> float:
+            result = probes.get(meta.base)
+            if result and result.ok:
+                return result.bps
+            return -1.0
+
+        candidates.sort(key=score, reverse=True)
+        if not any(score(m) > 0 for m in candidates):
+            log.warning("所有镜像测速失败，按默认顺序尝试。")
+        return candidates
+
+    def _copilotj_note(self, target: Path, backup: Optional[Path], restored: dict) -> None:
+        try:
+            jars = list((target / "plugins").glob("CopilotJBridge-*.jar"))
+            if not jars:
+                return
+            log.info("检测到 CopilotJ 插件：%s", jars[0].name)
+            log.info("CopilotJ 的 Python 端补丁通常保存在 %%LOCALAPPDATA%%\\CopilotJ，"
+                     "不在 Fiji 目录内，一般不受本次替换影响；如升级后启动异常，请重新运行 CopilotJ 补丁工具。")
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # 网络诊断
+    # ------------------------------------------------------------------
+    def diagnose(self) -> str:
+        from .net import resolve
+
+        lines: list[str] = []
+        lines.append(f"FijiPack 更新器 {__version__}（非官方）网络诊断")
+        lines.append(f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append(f"安装目录：{self.settings.install_dir}")
+        local = local_version(Path(self.settings.install_dir))
+        lines.append(f"本地版本：{local.describe()}")
+        filename = config.zip_filename()
+        lines.append(f"目标文件：{filename}")
+        lines.append("")
+        bases = self.settings.mirror_bases()
+        for base in bases:
+            self._check_cancel()
+            host = base.split("//", 1)[-1].split("/", 1)[0]
+            lines.append(f"== {base}")
+            try:
+                ips = resolve(host, timeout=6)
+                lines.append(f"  DNS：{', '.join(ips)}")
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"  DNS 失败：{exc}")
+            try:
+                meta = fetch_mirror_meta(base, filename, self.client, 18)
+                if meta.ok:
+                    lines.append(f"  大小：{format_bytes(meta.size)}")
+                    lines.append(f"  构建时间：{format_datetime(meta.last_modified)}")
+                    lines.append(f"  SHA-512：{meta.sha512[:16] + '…' if meta.sha512 else '获取失败'}")
+                else:
+                    lines.append(f"  读取失败：{meta.error}")
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"  读取失败：{exc}")
+            probe = probe_mirror(base, filename, 5.0, self.client)
+            if probe.ok:
+                lines.append(f"  单连接测速：{format_speed(probe.bps)}")
+            else:
+                lines.append(f"  测速失败：{probe.error}")
+            lines.append("")
+        lines.append(f"下载磁盘可用空间：{format_bytes(free_space(config.download_dir().parent))}")
+        lines.append(f"安装磁盘可用空间：{format_bytes(free_space(Path(self.settings.install_dir).parent))}")
+        text = "\n".join(lines)
+        for line in lines:
+            log.info(line)
+        return text
