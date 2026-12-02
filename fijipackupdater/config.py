@@ -89,6 +89,9 @@ def logs_dir() -> Path:
 @dataclass
 class Settings:
     install_dir: str = field(default_factory=lambda: str(default_install_dir()))
+    update_mode: str = "incremental"  # incremental / full
+    preserve_modified_files: bool = True
+    only_update_site_files: bool = False
     mirror_mode: str = "auto"  # auto / official / pasteur / custom
     custom_mirror: str = ""
     connections: int = DEFAULT_CONNECTIONS
@@ -100,9 +103,13 @@ class Settings:
 
     def normalized(self) -> "Settings":
         self.install_dir = os.path.abspath(os.path.expandvars(os.path.expanduser(self.install_dir)))
+        self.preserve_modified_files = bool(self.preserve_modified_files)
+        self.only_update_site_files = bool(self.only_update_site_files)
         self.connections = max(MIN_CONNECTIONS, min(MAX_CONNECTIONS, int(self.connections)))
         self.chunk_mb = max(1, min(64, int(self.chunk_mb)))
         self.keep_backups = max(0, min(10, int(self.keep_backups)))
+        if self.update_mode not in ("incremental", "full"):
+            self.update_mode = "incremental"
         if self.mirror_mode not in ("auto", "official", "pasteur", "custom"):
             self.mirror_mode = "auto"
         self.custom_mirror = self.custom_mirror.strip().rstrip("/")

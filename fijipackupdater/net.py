@@ -584,7 +584,8 @@ def fetch_mirror_meta(base: str, filename: str, client: Optional[HttpClient] = N
 
 
 def probe_mirror(base: str, filename: str, seconds: float = 6.0,
-                 client: Optional[HttpClient] = None) -> ProbeResult:
+                 client: Optional[HttpClient] = None,
+                 max_bytes: int = 4 * 1024 * 1024) -> ProbeResult:
     """用 Range 请求下载几秒，估算单连接速度。"""
     base = base.rstrip("/")
     url = f"{base}/{urllib.parse.quote(filename)}"
@@ -594,7 +595,7 @@ def probe_mirror(base: str, filename: str, seconds: float = 6.0,
     conn = None
     try:
         conn, resp, _ = client.open(url, timeout=seconds + 8,
-                                    headers={"Range": "bytes=0-4194303"})
+                                    headers={"Range": f"bytes=0-{max_bytes - 1}"})
         result.status = resp.status
         result.latency = time.monotonic() - start
         if resp.status not in (200, 206):
@@ -602,7 +603,7 @@ def probe_mirror(base: str, filename: str, seconds: float = 6.0,
         read = 0
         while True:
             elapsed = time.monotonic() - start
-            if elapsed >= seconds or read >= 4 * 1024 * 1024:
+            if elapsed >= seconds or read >= max_bytes:
                 break
             block = resp.read(65536)
             if not block:

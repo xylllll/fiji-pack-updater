@@ -364,6 +364,21 @@ def make_staging_dir(target: Path) -> Path:
     return staging
 
 
+def make_backup_dir(target: Path, keep_backup: bool) -> Path:
+    """为增量更新创建只保存被替换/删除文件的备份目录（命名与完整更新一致）。"""
+    target = Path(target)
+    parent = target.parent
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    label = "backup" if keep_backup else "old"
+    backup = parent / f"{target.name}.{label}-{stamp}"
+    counter = 1
+    while backup.exists():
+        backup = parent / f"{target.name}.{label}-{stamp}-{counter}"
+        counter += 1
+    backup.mkdir(parents=True)
+    return backup
+
+
 def backup_and_swap(target: Path, app_root: Path, keep_backup: bool) -> Path:
     """把旧安装改名为备份，再把新目录改名为安装目录；失败自动回滚。"""
     target = Path(target)

@@ -31,6 +31,11 @@ MIRROR_CHOICES = [
     ("custom", "自定义…"),
 ]
 
+UPDATE_MODE_CHOICES = [
+    ("incremental", "增量更新：只替换变化的文件（推荐）"),
+    ("full", "下载完整包（约 673 MB）"),
+]
+
 COLOR_OK = "#1a7f37"
 COLOR_UPDATE = "#bf6a02"
 COLOR_UNKNOWN = "#57606a"
@@ -67,9 +72,9 @@ class UpdaterApp(tk.Tk):
         self.title(f"{config.APP_TITLE} {__version__}（非官方）")
         screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
         win_w = min(980, max(860, screen_w - 160))
-        win_h = min(840, max(720, screen_h - 120))
+        win_h = min(920, max(760, screen_h - 120))
         self.geometry(f"{win_w}x{win_h}")
-        self.minsize(820, 700)
+        self.minsize(820, 760)
         self._log_height = 8 if win_h >= 800 else 3
         try:
             self.iconbitmap(str(config.assets_dir() / "fijipack.ico"))
@@ -162,7 +167,7 @@ class UpdaterApp(tk.Tk):
         tk.Label(header, text="非官方", bg="#eaeef2", fg="#57606a",
                  padx=8, pady=2, font=(self._family, 9, "bold")).grid(
             row=0, column=1, sticky="w", padx=(8, 0))
-        ttk.Label(header, text="非官方第三方工具 · 官方完整包 · 多线程断点续传 · SHA-512 校验",
+        ttk.Label(header, text="非官方第三方工具 · 官方完整包 · 增量替换变化的文件 · 完整性校验",
                   style="Subtitle.TLabel").grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
         self.badge = tk.Label(header, text="尚未检查", bg=COLOR_UNKNOWN, fg="white",
                               padx=10, pady=3, font=(self._family, 9, "bold"))
@@ -235,9 +240,37 @@ class UpdaterApp(tk.Tk):
             opt_frame, text="更新前保留旧版本备份（推荐）", variable=self.backup_var)
         self.backup_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.preserve_check = ttk.Checkbutton(
-            opt_frame, text="恢复旧安装中的额外插件/脚本/jar（推荐）",
+            opt_frame, text="完整包模式：恢复旧安装中的额外插件/脚本/jar（推荐）",
             variable=self.preserve_var)
         self.preserve_check.grid(row=2, column=2, columnspan=3, sticky="w", pady=(8, 0))
+
+        ttk.Label(opt_frame, text="更新方式", style="Field.TLabel").grid(
+            row=3, column=0, sticky="w", pady=(8, 0))
+        self.mode_var = tk.StringVar()
+        self.mode_combo = ttk.Combobox(
+            opt_frame, textvariable=self.mode_var, state="readonly", width=30,
+            values=[label for _, label in UPDATE_MODE_CHOICES])
+        self.mode_combo.grid(row=3, column=1, sticky="w", padx=(8, 18), pady=(8, 0))
+        ttk.Label(opt_frame,
+                  text="增量模式仍以官方完整包为准：只读取包内目录，下载变化的文件。",
+                  style="Field.TLabel", wraplength=520).grid(
+            row=3, column=2, columnspan=3, sticky="w", pady=(8, 0))
+
+        self.preserve_modified_var = tk.BooleanVar(
+            value=self.settings.preserve_modified_files)
+        self.preserve_modified_check = ttk.Checkbutton(
+            opt_frame, text="保留本地修改过的文件（推荐：只更新未被修改的文件）",
+            variable=self.preserve_modified_var)
+        self.preserve_modified_check.grid(row=4, column=0, columnspan=5,
+                                          sticky="w", pady=(8, 0))
+
+        self.only_site_var = tk.BooleanVar(value=self.settings.only_update_site_files)
+        self.only_site_check = ttk.Checkbutton(
+            opt_frame,
+            text="只更新更新站文件（跳过 Java 运行时/启动器等未跟踪文件）",
+            variable=self.only_site_var)
+        self.only_site_check.grid(row=5, column=0, columnspan=5,
+                                  sticky="w", pady=(8, 0))
 
         # 按钮
         buttons = ttk.Frame(root)
@@ -286,8 +319,8 @@ class UpdaterApp(tk.Tk):
         ttk.Button(log_buttons, text="打开日志目录", command=self._open_logs).grid(
             row=0, column=1, padx=(6, 0))
 
-        footer = ttk.Label(root, text="提示：更新前请完全退出 Fiji；下载中断后重新运行会自动续传。"
-                                      "FijiPack Updater 与 Fiji/ImageJ 官方项目无关。",
+        footer = ttk.Label(root, text="提示：更新前请完全退出 Fiji；失败会自动重试并回滚，"
+                                      "被替换的文件可在备份中找回。FijiPack Updater 与 Fiji/ImageJ 官方项目无关。",
                            style="Subtitle.TLabel")
         footer.grid(row=7, column=0, sticky="w", pady=(8, 0))
 
@@ -296,9 +329,14 @@ class UpdaterApp(tk.Tk):
     def _apply_settings_to_ui(self) -> None:
         labels = {key: label for key, label in MIRROR_CHOICES}
         self.mirror_var.set(labels.get(self.settings.mirror_mode, MIRROR_CHOICES[0][1]))
+        mode_labels = {key: label for key, label in UPDATE_MODE_CHOICES}
+        self.mode_var.set(mode_labels.get(self.settings.update_mode,
+                                          UPDATE_MODE_CHOICES[0][1]))
         self.conn_var.set(self.settings.connections)
         self.backup_var.set(self.settings.backup_before_update)
         self.preserve_var.set(self.settings.preserve_user_files)
+        self.preserve_modified_var.set(self.settings.preserve_modified_files)
+        self.only_site_var.set(self.settings.only_update_site_files)
         self.custom_var.set(self.settings.custom_mirror)
         self.install_var.set(self.settings.install_dir)
         self._update_custom_state()
@@ -314,6 +352,13 @@ class UpdaterApp(tk.Tk):
             if label == current:
                 return key
         return "auto"
+
+    def _selected_update_mode(self) -> str:
+        current = self.mode_var.get()
+        for key, label in UPDATE_MODE_CHOICES:
+            if label == current:
+                return key
+        return "incremental"
 
     # ------------------------------------------------------------------
     # 设置
@@ -337,12 +382,15 @@ class UpdaterApp(tk.Tk):
         except (tk.TclError, ValueError):
             connections = config.DEFAULT_CONNECTIONS
         self.settings.install_dir = os.path.abspath(os.path.expanduser(install_dir))
+        self.settings.update_mode = self._selected_update_mode()
         self.settings.mirror_mode = mode
         self.settings.custom_mirror = custom
         self.settings.connections = max(config.MIN_CONNECTIONS,
                                         min(config.MAX_CONNECTIONS, connections))
         self.settings.backup_before_update = bool(self.backup_var.get())
         self.settings.preserve_user_files = bool(self.preserve_var.get())
+        self.settings.preserve_modified_files = bool(self.preserve_modified_var.get())
+        self.settings.only_update_site_files = bool(self.only_site_var.get())
         config.save_settings(self.settings)
         return True
 
@@ -381,19 +429,38 @@ class UpdaterApp(tk.Tk):
             messagebox.showerror("安装目录无效", msg)
             return
         force = False
+        incremental = self.settings.update_mode == "incremental"
         if self.check_result and self.check_result.needs_update is False:
-            if not messagebox.askyesno(
-                    "已是最新版本",
-                    f"{self.check_result.message}\n\n是否仍然重新下载并安装最新完整包？"):
+            question = ("是否仍然检查完整包，并修复被修改或缺失的文件？"
+                        if incremental else "是否仍然重新下载并安装最新完整包？")
+            if not messagebox.askyesno("已是最新版本",
+                                       f"{self.check_result.message}\n\n{question}"):
                 return
             force = True
         size_text = format_bytes(self.check_result.remote_size) if (
             self.check_result and self.check_result.remote_size) else "约 673 MB"
-        detail = (f"将下载官方完整包（{size_text}），校验 SHA-512 后替换安装目录：\n"
-                  f"{self.settings.install_dir}\n\n"
-                  f"更新前请完全退出 Fiji。\n"
-                  f"{'旧版本会保留为备份。' if self.settings.backup_before_update else '注意：已关闭备份，更新后旧版本会被删除。'}\n\n"
-                  f"继续吗？")
+        backup_note = ("被替换的文件会保留为备份。" if self.settings.backup_before_update
+                       else "注意：已关闭备份，被替换的文件不会保留。")
+        if incremental:
+            if self.settings.preserve_modified_files:
+                modified_note = ("本地修改过的文件会保留在原处，并复制到备份；"
+                                 "只更新完整包中变化且本地未修改的文件。")
+            else:
+                modified_note = "注意：已关闭“保留本地修改”，本地修改过的包内文件会被官方版本覆盖。"
+            scope_note = ("当前为“只更新更新站文件”模式：Java 运行时、启动器等"
+                          "未跟踪文件会跳过，不会更新。\n"
+                          if self.settings.only_update_site_files else "")
+            detail = (f"将读取官方完整包（{size_text}）的目录清单，只下载并替换其中发生变化的文件：\n"
+                      f"{self.settings.install_dir}\n\n"
+                      f"通常只需下载几 MB；Java 运行时、启动器等如有变化也会自动包含。\n"
+                      f"{scope_note}{modified_note}\n"
+                      f"更新前请完全退出 Fiji。\n{backup_note}\n\n继续吗？")
+        else:
+            detail = (f"将下载官方完整包（{size_text}），校验 SHA-512 后替换安装目录：\n"
+                      f"{self.settings.install_dir}\n\n"
+                      f"更新前请完全退出 Fiji。\n"
+                      f"{'旧版本会保留为备份。' if self.settings.backup_before_update else '注意：已关闭备份，更新后旧版本会被删除。'}\n\n"
+                      f"继续吗？")
         if not messagebox.askyesno("开始更新", detail):
             return
         self._start_worker("更新", lambda: self._task_update(force))
@@ -545,15 +612,16 @@ class UpdaterApp(tk.Tk):
             extra = f"  SHA-512 {check.selected.sha512[:12]}…"
         self.mirror_label.configure(text=f"{host}{extra}")
         self.message_label.configure(text=check.message)
+        incremental = self.settings.update_mode == "incremental"
         if check.status == "update":
             self._badge("发现新版本", COLOR_UPDATE)
-            self.update_btn.configure(text="下载并更新")
+            self.update_btn.configure(text="增量更新" if incremental else "下载并更新")
         elif check.status == "latest":
             self._badge("已是最新", COLOR_OK)
-            self.update_btn.configure(text="重新安装最新版")
+            self.update_btn.configure(text="检查并修复文件" if incremental else "重新安装最新版")
         else:
             self._badge("版本未知", COLOR_UNKNOWN)
-            self.update_btn.configure(text="下载并安装最新版")
+            self.update_btn.configure(text="增量安装" if incremental else "下载并安装最新版")
         for warning in check.warnings:
             log.warning(warning)
         self._set_stage("检查完成", 0)
@@ -581,14 +649,19 @@ class UpdaterApp(tk.Tk):
             if restored_count:
                 summary += f"\n已恢复 {restored_count} 个额外文件。"
             if result.backup:
-                summary += f"\n旧版本备份：{result.backup.name}"
+                summary += f"\n被替换/移除/保留文件的备份：{result.backup.name}"
                 self.backup_btn.configure(state="normal")
             if messagebox.askyesno("更新完成", summary + "\n\n是否打开 Fiji 安装目录？"):
                 self._open_install()
         else:
             self._badge("已是最新", COLOR_OK)
             self.message_label.configure(text=result.message)
-            messagebox.showinfo("无需更新", result.message)
+            if result.preserved or result.preserved_metadata:
+                messagebox.showinfo("已保留本地修改", result.message)
+            elif result.skipped_runtime:
+                messagebox.showinfo("更新站文件已是最新", result.message)
+            else:
+                messagebox.showinfo("无需更新", result.message)
 
     def _on_error(self, name: str, message: str) -> None:
         silent = self._auto_checking and name == "检查更新"
@@ -693,11 +766,12 @@ class UpdaterApp(tk.Tk):
                 widget.configure(state=state)
             except tk.TclError:
                 pass
-        for widget in (self.install_entry, self.mirror_combo, self.conn_spin,
-                       self.backup_check, self.preserve_check):
+        for widget in (self.install_entry, self.mirror_combo, self.mode_combo,
+                       self.conn_spin, self.backup_check, self.preserve_check,
+                       self.preserve_modified_check, self.only_site_check):
             try:
-                widget.configure(state=state if widget is not self.mirror_combo else
-                                 ("readonly" if enabled else "disabled"))
+                widget.configure(state=state if widget not in (self.mirror_combo, self.mode_combo)
+                                 else ("readonly" if enabled else "disabled"))
             except tk.TclError:
                 pass
         self._update_custom_state()

@@ -132,6 +132,7 @@ class ServiceTests(unittest.TestCase):
 
         self.settings = Settings(
             install_dir=str(self.install),
+            update_mode="full",
             mirror_mode="custom",
             custom_mirror=f"http://127.0.0.1:{self.port}/latest",
             connections=3,
@@ -143,6 +144,8 @@ class ServiceTests(unittest.TestCase):
         self.patches = [
             mock.patch.object(config, "download_dir", lambda: self.tmp / "downloads"),
             mock.patch.object(config, "cache_dir", lambda: self.tmp / "cache"),
+            mock.patch("fijipackupdater.service.running_fiji_processes",
+                       return_value=[]),
         ]
         for patch in self.patches:
             patch.start()
